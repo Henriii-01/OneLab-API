@@ -31,7 +31,7 @@ type PaperlessFileMetadata struct {
 	ID                  int     `json:"id"`
 	Correspondent       int     `json:"correspondent"`
 	DocumentType        int     `json:"document_type"`
-	StoragePath         *string `json:"storage_path"`
+	StoragePath         *int    `json:"storage_path"`
 	Title               string  `json:"title"`
 	Content             string  `json:"content"`
 	Tags                []int   `json:"tags"`
@@ -40,7 +40,7 @@ type PaperlessFileMetadata struct {
 	Modified            string  `json:"modified"`
 	Added               string  `json:"added"`
 	DeletedAt           *string `json:"deleted_at"`
-	ArchiveSerialNumber *string `json:"archive_serial_number"`
+	ArchiveSerialNumber *int    `json:"archive_serial_number"`
 	OriginalFileName    string  `json:"original_file_name"`
 	ArchivedFileName    string  `json:"archived_file_name"`
 	Owner               int     `json:"owner"`
