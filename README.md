@@ -6,7 +6,7 @@
 OneLab-API is a small Go API gateway that brings self-hosted services behind a single authenticated HTTP interface. It currently supports:
 
 - auth integrations for token issuance and validation
-- file integrations for Nextcloud and Paperless-ngx
+- file integrations for Nextcloud, Paperless-ngx, and Immich
 - a local shell backend for executing Docker commands through the host Docker CLI
 
 The project is designed to run as a single lightweight service and can be deployed with Docker, Docker Compose, or a self-hosted GitHub Actions runner.
@@ -29,7 +29,7 @@ The project is designed to run as a single lightweight service and can be deploy
 - [main.go](main.go) — app startup and HTTP routing
 - [registry.go](registry.go) — integration wiring for auth, file, backup, and encryption services
 - [auth/](auth) — auth integrations and validation logic
-- [fileService/](fileService) — Nextcloud and Paperless file integrations and transfers
+- [fileService/](fileService) — Nextcloud, Paperless, and Immich file integrations and transfers
 - [backupService/](backupService) — backup orchestration, backup endpoints, Paperless exports, and target uploads
 - [encryptionService/](encryptionService) — backup encryption integrations, including PGP
 - [shellService/](shellService) — shell execution service implementations
@@ -101,6 +101,10 @@ ONELAB_NEXTCLOUD_PASSWORD=your-nextcloud-password
 ONELAB_PAPERLESS_BASE_URL=http://paperless.local/
 ONELAB_PAPERLESS_TOKEN=your-paperless-api-token
 
+# Immich
+ONELAB_IMMICH_BASE_URL=http://immich.local:2283/
+ONELAB_IMMICH_API_KEY=your-immich-api-key
+
 # OpenPGP public key (ASCII-armored)
 ONELAB_PGP_PUBLIC_KEY="-----BEGIN PGP PUBLIC KEY BLOCK----- ..."
 ```
@@ -136,7 +140,7 @@ The OAuth integration validates bearer tokens by validating them against the con
 
 ## File integrations
 
-The file service integrations are registered in [fileService/registry.go](fileService/registry.go) and implemented in [fileService/nextcloud.go](fileService/nextcloud.go) and [fileService/paperless.go](fileService/paperless.go).
+The file service integrations are registered in [fileService/registry.go](fileService/registry.go) and implemented in [fileService/nextcloud.go](fileService/nextcloud.go), [fileService/paperless.go](fileService/paperless.go), and [fileService/immich.go](fileService/immich.go).
 
 ### `nextcloud`
 
@@ -150,6 +154,13 @@ The file service integrations are registered in [fileService/registry.go](fileSe
 - supports file lookup and transfer-style workflows for the Paperless service
 - requires `ONELAB_PAPERLESS_TOKEN`
 - base URL via `ONELAB_PAPERLESS_BASE_URL`
+
+### `immich`
+
+- supports file lookup by original filename, download, and upload
+- requires `ONELAB_IMMICH_API_KEY` with the permissions `user.read`, `asset.read`, `asset.download`, and `asset.upload`
+- base URL via `ONELAB_IMMICH_BASE_URL`
+- accepts photos and videos only, so encrypted files and backup archives cannot be uploaded to it
 
 ## OpenPGP encryption
 
