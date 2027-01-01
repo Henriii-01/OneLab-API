@@ -8,5 +8,4 @@ services:
     env_file:
       - .env
     volumes:
-      - ./config:/config:ro
       - /var/run/docker.sock:/var/run/docker.sock

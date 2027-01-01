@@ -2,13 +2,14 @@ package main
 
 import (
 	"encoding/json"
-	"log"
 	"net/http"
 	"os"
 
 	"github.com/HTMLuke/OneLab-API/auth"
-	"github.com/HTMLuke/OneLab-API/config"
+	backupservice "github.com/HTMLuke/OneLab-API/backupService"
+	encryptionservice "github.com/HTMLuke/OneLab-API/encryptionService"
 	"github.com/HTMLuke/OneLab-API/fileService"
+	"github.com/HTMLuke/OneLab-API/logging"
 	"github.com/HTMLuke/OneLab-API/secretProvider"
 	"github.com/joho/godotenv"
 )
@@ -20,24 +21,23 @@ type Response struct {
 }
 
 func main() {
+	logger := logging.New()
+
 	if _, err := os.Stat(".env"); err == nil {
 		if err := godotenv.Load(".env"); err != nil {
-			log.Printf("Warning: failed to load .env: %v", err)
+			logger.Warn("failed to load environment file", "error", err)
 		}
 	}
 
-	// Initialize Config Service
-	cfgService, err := config.NewConfigService()
-	if err != nil {
-		log.Printf("Warning: Failed to load config file (falling back to defaults & env): %v", err)
-	}
-	secretService := secretProvider.NewSecretService()
+	secretService := secretProvider.NewSecretService(logger)
 	mux := http.NewServeMux()
 
-	// Build controllers and wire in every integration enabled in config
-	authController := auth.NewAuthController()
-	fController := fileService.NewFileController()
-	registerIntegrations(cfgService, secretService, fController, authController)
+	// Build controllers and wire in integrations configured through environment variables.
+	authController := auth.NewAuthController(logger)
+	eController := encryptionservice.NewController()
+	fController := fileService.NewFileController(logger, eController.Encrypt)
+	bController := backupservice.NewController(logger, eController.Encrypt)
+	registerIntegrations(secretService, fController, bController, authController, eController, logger)
 	authController.RegisterRoutes(mux)
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -51,9 +51,10 @@ func main() {
 	})
 
 	fController.RegisterRoutes(mux, authController.Middleware)
+	bController.RegisterRoutes(mux, authController.Middleware)
 
-	log.Println("Server starting on port 8080...")
-	if err := http.ListenAndServe(":8080", mux); err != nil {
-		log.Fatal(err)
+	logger.Info("server starting", "address", ":8080")
+	if err := http.ListenAndServe(":8080", logging.AccessLog(logger, mux)); err != nil {
+		logger.Error("server stopped", "error", err)
 	}
 }
