@@ -1,0 +1,126 @@
+name: Release Draft
+
+# Push to main -> CI -> build binaries and image -> draft release.
+# Nothing reaches users until the draft is published by hand, which triggers
+# publish-image.yaml.
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yaml
+
+  binaries:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build release files
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags="-s -w" -o build/onelab-api .
+            tar -czf "dist/onelab-api_linux_${arch}.tar.gz" \
+              -C build onelab-api -C .. LICENSE README.md
+          done
+          cp docker-compose.yml dist/docker-compose.yml
+          # GitHub renames assets that start with a dot.
+          cp .env.example dist/env.example
+          cd dist
+          sha256sum -- * > ../checksums.txt
+          mv ../checksums.txt .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Only a commit tag here. Version and "latest" are set on publication.
+      - name: Build and push release candidate
+        run: |
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA}" \
+            --push .
+
+  draft:
+    needs: [binaries, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Create or update draft release
+        run: |
+          # Reuse the pending draft, keeping a version changed by hand.
+          tag="$(gh api "repos/$GH_REPO/releases?per_page=100" --jq \
+            '[.[] | select(.draft and .author.login == "github-actions[bot]")][0].tag_name // empty')"
+          exists=true
+
+          if [ -z "$tag" ]; then
+            exists=false
+            last="$(gh api "repos/$GH_REPO/releases?per_page=100" --jq \
+              '.[] | select(.draft | not) | .tag_name' \
+              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
+            if [ -z "$last" ]; then
+              tag=v0.1.0
+            else
+              tag="${last%.*}.$(( ${last##*.} + 1 ))"
+            fi
+          fi
+
+          gh api "repos/$GH_REPO/releases/generate-notes" \
+            -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body > notes.md
+
+          if [ "$exists" = true ]; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --draft --target "$GITHUB_SHA" --notes-file notes.md
+          else
+            gh release create "$tag" dist/* --draft --target "$GITHUB_SHA" \
+              --title "$tag" --notes-file notes.md
+          fi
+          echo "Draft $tag is ready: https://github.com/$GH_REPO/releases" >> "$GITHUB_STEP_SUMMARY"
