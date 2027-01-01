@@ -1,8 +1,6 @@
 services:
   onelab-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/henriii-01/onelab-api:${ONELAB_VERSION:-latest}
     container_name: onelab-api
     restart: unless-stopped
     ports:
