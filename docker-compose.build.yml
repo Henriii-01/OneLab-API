@@ -1,0 +1,8 @@
+# Builds the image from the local source instead of using the published one:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
+services:
+  onelab-api:
+    image: onelab-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile

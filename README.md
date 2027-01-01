@@ -9,7 +9,7 @@ OneLab-API is a small Go API gateway that brings self-hosted services behind a s
 - file integrations for Nextcloud and Paperless-ngx
 - a local shell backend for executing Docker commands through the host Docker CLI
 
-The project is designed to run as a single lightweight service and can be deployed with Docker, Docker Compose, or a self-hosted GitHub Actions runner.
+The project is designed to run as a single lightweight service and can be deployed with Docker or Docker Compose.
 
 ---
 
@@ -34,8 +34,9 @@ The project is designed to run as a single lightweight service and can be deploy
 - [config/](config) — configuration loading and defaults
 - [secretProvider/](secretProvider) — environment-based secret access
 - [Dockerfile](Dockerfile) — production container image
-- [docker-compose.yml](docker-compose.yml) — local compose run configuration
-- [.github/workflows/deploy.yaml](.github/workflows/deploy.yaml) — self-hosted deployment workflow
+- [docker-compose.yml](docker-compose.yml) — runs the published image
+- [docker-compose.build.yml](docker-compose.build.yml) — compose override that builds from local source
+- [.github/workflows/](.github/workflows) — CI, draft releases, and image publishing
 
 ---
 
@@ -248,10 +249,25 @@ The service listens on port `8080`.
 
 ### Using Docker Compose
 
-This project includes [docker-compose.yml](docker-compose.yml), which builds the app and mounts the Docker socket so the shell service can reach the host Docker daemon:
+This project includes [docker-compose.yml](docker-compose.yml), which runs the published image and mounts the `config` directory and the Docker socket so the shell service can reach the host Docker daemon:
 
 ```bash
-docker compose up --build
+docker compose up -d
+```
+
+To update to the latest published release:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+Set `ONELAB_VERSION` in `.env` (for example `ONELAB_VERSION=v0.1.0`) to pin a release. The default is `latest`.
+
+To build from the local source instead:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
 ```
 
 The compose file exposes:
@@ -285,19 +301,12 @@ This is required because the `dockerCmd` service shells out to Docker from insid
 
 ---
 
-## Deployment
+## Releases
 
-The repository includes a self-hosted GitHub Actions deployment workflow at [.github/workflows/deploy.yaml](.github/workflows/deploy.yaml).
-
-The workflow:
-
-- deploys to dev on the `dev` branch
-- deploys to prod on the `main` branch with manual approval
-- stops and removes the previous container
-- rebuilds the image
-- restarts the app container with environment variables and Docker socket access
-
-The deployment also mounts the Docker socket (`/var/run/docker.sock`) so that the app can execute commands against the host engine.
+1. Every push to `main` runs CI. CI can also be started manually from the Actions tab, which never creates a release.
+2. After CI passes, Linux binaries and a container image for amd64 and arm64 are built and attached to a draft release.
+3. Review the draft on the GitHub releases page and publish it manually. Change the tag in the draft for a minor or major release.
+4. Publishing tags the image with the version and `latest`, so `docker compose pull` picks it up. Pre-releases do not move `latest`.
 
 ---
 
