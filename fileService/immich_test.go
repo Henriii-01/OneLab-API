@@ -32,6 +32,9 @@ func newTestImmich(t *testing.T, items string) (*ImmichService, *string) {
 		}
 		io.WriteString(w, `{"assets":{"items":`+items+`}}`)
 	})
+	mux.HandleFunc("GET /api/assets/abc", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"id":"abc","originalFileName":"IMG_1.jpg"}`)
+	})
 	mux.HandleFunc("GET /api/assets/abc/original", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "image")
 	})
