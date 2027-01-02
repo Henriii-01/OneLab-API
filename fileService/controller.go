@@ -1,16 +1,23 @@
 package fileService
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const maxUploadBytes = 200 << 20
+
+// IDs end up in service URLs, so no slashes or dots
+var validID = regexp.MustCompile(`^[0-9a-fA-F-]+$`).MatchString
 
 type FileController struct {
 	// A map of available integration services (e.g., "nextcloud", "paperless")
@@ -32,162 +39,83 @@ func (c *FileController) AddIntegration(name string, service IntegrationService)
 	c.integrations[name] = service
 }
 
-func (c *FileController) GetValueFromBody(r *http.Request, key string) (string, error) {
-	// Is Body even there
-	if r.Body == nil {
-		return "", fmt.Errorf("request body is nil")
-	}
-
-	// Read complete body into bytes
-	bodyBytes, err := io.ReadAll(r.Body)
-	if err != nil {
-		return "", err
-	}
-
-	// We add the body back to the request so it can be read again later if needed (e.g., for file transfer)
-	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-	// Check if body is empty
-	if len(bodyBytes) == 0 {
-		return "", fmt.Errorf("request body is empty")
-	}
-
-	// Parse body as JSON into a map
-	var bodyMap map[string]interface{}
-	if err := json.Unmarshal(bodyBytes, &bodyMap); err != nil {
-		return "", fmt.Errorf("failed to decode JSON: %v", err)
-	}
-
-	//return the value for the specified key if it exists and is a string
-	if value, exists := bodyMap[key]; exists {
-		if str, ok := value.(string); ok {
-			return str, nil
-		}
-		return "", fmt.Errorf("key '%s' exists but is not a string", key)
-	}
-
-	return "", fmt.Errorf("key '%s' not found in body", key)
-}
-
-func (c *FileController) GetValueFromQuery(r *http.Request, key string) (string, error) {
-	value := r.URL.Query().Get(key)
-	if value == "" {
-		return "", fmt.Errorf("missing '%s' in query parameters", key)
-	}
-	return value, nil
-}
-
-func (c *FileController) GetOptionalValueFromBody(r *http.Request, key string) (string, error) {
-	value, err := c.GetValueFromBody(r, key)
-	if err != nil && strings.HasPrefix(err.Error(), fmt.Sprintf("key '%s' not found", key)) {
-		return "", nil
-	}
-	return value, err
-}
-
 func (c *FileController) HTTPTransferHandler(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	source, err := c.GetValueFromBody(r, "source")
-	if err != nil {
-		http.Error(w, fmt.Sprintf("source query parameter is required: %v", err), http.StatusBadRequest)
+	var body struct{ Source, Target, ID, Filename, Encryption string }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
 		return
 	}
-	target, err := c.GetValueFromBody(r, "target")
-	if err != nil {
-		http.Error(w, fmt.Sprintf("target query parameter is required: %v", err), http.StatusBadRequest)
+	svc, tvc := c.integrations[body.Source], c.integrations[body.Target]
+	if svc == nil || tvc == nil {
+		http.Error(w, "source and target must be supported integrations", http.StatusBadRequest)
 		return
 	}
-
-	filename, err := c.GetValueFromBody(r, "filename")
-	if err != nil {
-		http.Error(w, fmt.Sprintf("filename query parameter is required: %v", err), http.StatusBadRequest)
-		return
-	}
-	encryption, err := c.GetOptionalValueFromBody(r, "encryption")
-	if err != nil {
-		http.Error(w, fmt.Sprintf("encryption must be a string: %v", err), http.StatusBadRequest)
+	if (body.ID == "" && body.Filename == "") || (body.ID != "" && !validID(body.ID)) {
+		http.Error(w, "filename or a valid id is required", http.StatusBadRequest)
 		return
 	}
 
-	tvc, exists := c.integrations[target]
-	if !exists {
-		http.Error(w, fmt.Sprintf("Target software '%s' is not supported", target), http.StatusBadRequest)
-		return
-	}
-
-	svc, exists := c.integrations[source]
-	if !exists {
-		http.Error(w, fmt.Sprintf("Source software '%s' is not supported", source), http.StatusBadRequest)
-		return
-	}
-	err, statusCode := c.TransferHandler(svc, tvc, filename, encryption, r.Context())
-	if err != nil {
-		c.log(r.Context(), slog.LevelWarn, "file transfer failed", "source", source, "target", target, "status", statusCode, "duration_ms", time.Since(started).Seconds()*1000)
-		http.Error(w, fmt.Sprintf("Error transferring file: %v", err), statusCode)
-		return
+	var err error
+	var statusCode int
+	if body.ID != "" {
+		err, statusCode = c.copyFile(r.Context(), svc, tvc, body.ID, body.ID, body.Encryption)
 	} else {
-		c.log(r.Context(), slog.LevelInfo, "file transfer completed", "source", source, "target", target, "status", statusCode, "duration_ms", time.Since(started).Seconds()*1000)
-		w.WriteHeader(statusCode)
-		return
+		err, statusCode = c.TransferHandler(svc, tvc, body.Filename, body.Encryption, r.Context())
 	}
+	level, message := slog.LevelInfo, "file transfer completed"
+	if err != nil {
+		level, message = slog.LevelWarn, "file transfer failed"
+		http.Error(w, fmt.Sprintf("Error transferring file: %v", err), statusCode)
+	}
+	c.log(r.Context(), level, message, "source", body.Source, "target", body.Target, "status", statusCode, "duration_ms", time.Since(started).Milliseconds())
 }
+
 func (c *FileController) TransferHandler(svc IntegrationService, tvc IntegrationService, filename, encryption string, ctx context.Context) (error, int) {
-	var fileID string
-	destinationFilename := filename
 	foundFiles, err, statusCode := c.LookupHandler(svc, filename, ctx) // Reuse the lookup handler to validate the file exists before transfer
 	if err != nil {
 		return err, statusCode
 	}
 
-	// Check if foundFiles is a slice and has more than one element using reflection
+	var ids, names []string
 	switch files := foundFiles.(type) {
 	case []NextcloudFileResponse:
-
-		if len(files) == 0 {
-			return fmt.Errorf("file '%s' not found in source", filename), http.StatusNotFound
+		for _, f := range files {
+			ids, names = append(ids, f.Path), append(names, "")
 		}
-		if len(files) > 1 {
-			return fmt.Errorf("multiple files found with name '%s' in source, please specify more precise filename", filename), http.StatusBadRequest
-		}
-		fileID = files[0].Path
 	case []PaperlessFileResponse:
-		if len(files) == 0 {
-			return fmt.Errorf("file '%s' not found in source", filename), http.StatusNotFound
-		}
-		if len(files) > 1 {
-			return fmt.Errorf("multiple files found with name '%s' in source, please specify more precise filename", filename), http.StatusBadRequest
-		}
-		fileID = fmt.Sprintf("%d", files[0].ID)
-		if files[0].OriginalFileName != "" {
-			destinationFilename = files[0].OriginalFileName
+		for _, f := range files {
+			ids, names = append(ids, strconv.Itoa(f.ID)), append(names, f.OriginalFileName)
 		}
 	case []ImmichFileResponse:
-		if len(files) == 0 {
-			return fmt.Errorf("file '%s' not found in source", filename), http.StatusNotFound
-		}
-		if len(files) > 1 {
-			return fmt.Errorf("multiple files found with name '%s' in source, please specify more precise filename", filename), http.StatusBadRequest
-		}
-		fileID = files[0].ID
-		if files[0].OriginalFileName != "" {
-			destinationFilename = files[0].OriginalFileName
+		for _, f := range files {
+			ids, names = append(ids, f.ID), append(names, f.OriginalFileName)
 		}
 	default:
 		return fmt.Errorf("unsupported response type from source lookup"), http.StatusInternalServerError
 	}
+	if len(ids) == 0 {
+		return fmt.Errorf("file '%s' not found in source", filename), http.StatusNotFound
+	}
+	if len(ids) > 1 {
+		return fmt.Errorf("multiple files found with name '%s' in source, please specify more precise filename", filename), http.StatusBadRequest
+	}
+	if names[0] != "" {
+		filename = names[0]
+	}
+	return c.copyFile(ctx, svc, tvc, ids[0], filename, encryption)
+}
 
+func (c *FileController) copyFile(ctx context.Context, svc, tvc IntegrationService, fileID, filename, encryption string) (error, int) {
 	var file []byte
-	var downloadFilename string
-	if namedGetter, ok := svc.(NamedFileGetter); ok {
-		file, downloadFilename, err = namedGetter.GetFileWithName(ctx, fileID)
-		if err == nil {
-			destinationFilename = downloadFilename
-		}
+	var err error
+	if named, ok := svc.(NamedFileGetter); ok {
+		file, filename, err = named.GetFileWithName(ctx, fileID)
 	} else {
 		file, err = svc.GetFile(ctx, fileID)
 	}
 	if err != nil {
-		return fmt.Errorf("error retrieving file content: %v", err), http.StatusInternalServerError
+		return fmt.Errorf("error retrieving file content: %w", err), statusOf(err)
 	}
 	if encryption != "" {
 		if c.encryption == nil {
@@ -198,11 +126,10 @@ func (c *FileController) TransferHandler(svc IntegrationService, tvc Integration
 			return fmt.Errorf("error encrypting file with %s: %v", encryption, err), http.StatusBadRequest
 		}
 		// add right extension to filename if encrypted
-		destinationFilename += ".pgp"
+		filename += ".pgp"
 	}
 
-	err = tvc.AddFile(ctx, file, destinationFilename)
-	if err != nil {
+	if err := tvc.AddFile(ctx, file, filename); err != nil {
 		return fmt.Errorf("error adding file to target: %v", err), http.StatusInternalServerError
 	}
 	return nil, http.StatusOK
@@ -222,58 +149,134 @@ func (c *FileController) CheckIntegrationsStatus(ctx context.Context) map[string
 	}
 	return statusMap
 }
+
 func (c *FileController) HTTPLookupHandler(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	source, err := c.GetValueFromQuery(r, "source")
-	if err != nil {
-		http.Error(w, fmt.Sprintf("source query parameter is required: %v", err), http.StatusBadRequest)
+	source, filename := strings.ToLower(r.URL.Query().Get("source")), r.URL.Query().Get("filename")
+	svc, exists := c.integrations[source]
+	if !exists || filename == "" {
+		http.Error(w, "a supported source and a filename are required", http.StatusBadRequest)
 		return
 	}
-
-	filename, err := c.GetValueFromQuery(r, "filename")
-	if err != nil {
-		http.Error(w, fmt.Sprintf("filename query parameter is required: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	sourceSoft := strings.ToLower(source)
-	svc, exists := c.integrations[sourceSoft]
-	if !exists {
-		http.Error(w, fmt.Sprintf("source software '%s' is not supported", sourceSoft), http.StatusBadRequest)
-		return
-	}
-
 	result, err, statusCode := c.LookupHandler(svc, filename, r.Context())
 	if err != nil {
-		c.log(r.Context(), slog.LevelWarn, "file lookup failed", "source", sourceSoft, "status", statusCode, "duration_ms", time.Since(started).Seconds()*1000)
-		http.Error(w, fmt.Sprintf("Error looking up file from %s: %v", sourceSoft, err), statusCode)
+		c.log(r.Context(), slog.LevelWarn, "file lookup failed", "source", source, "status", statusCode, "duration_ms", time.Since(started).Milliseconds())
+		http.Error(w, fmt.Sprintf("Error looking up file from %s: %v", source, err), statusCode)
 		return
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(result); err != nil {
-		c.log(r.Context(), slog.LevelError, "file lookup response encoding failed", "source", sourceSoft, "status", http.StatusInternalServerError)
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-		return
-	}
-	c.log(r.Context(), slog.LevelInfo, "file lookup completed", "source", sourceSoft, "status", statusCode, "duration_ms", time.Since(started).Seconds()*1000)
-
+	c.log(r.Context(), slog.LevelInfo, "file lookup completed", "source", source, "status", statusCode, "duration_ms", time.Since(started).Milliseconds())
+	c.reply(w, r, result, nil)
 }
+
 func (c *FileController) LookupHandler(svc IntegrationService, filename string, ctx context.Context) (any, error, int) {
-
-	// Check if the service implements the FileLookuper interface
-	if lookuper, ok := svc.(FileLookuper); ok {
-		result, err := lookuper.LookupFile(ctx, filename)
-		if err != nil {
-			return nil, fmt.Errorf("Error looking up file from: %v", err), http.StatusInternalServerError
-		}
-
-		return result, nil, http.StatusOK
-
-	} else {
+	lookuper, ok := svc.(FileLookuper)
+	if !ok {
 		return nil, fmt.Errorf("lookup not supported for source"), http.StatusBadRequest
 	}
+	result, err := lookuper.LookupFile(ctx, filename)
+	if err != nil {
+		return nil, err, http.StatusInternalServerError
+	}
+	return result, nil, http.StatusOK
 }
+
+// HTTPSearchHandler searches by content (query) or by person
+func (c *FileController) HTTPSearchHandler(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	svc, query, person := c.integrations[q.Get("source")], q.Get("query"), q.Get("person")
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit < 1 {
+		limit = 25
+	}
+	limit = min(limit, 100)
+
+	var result any
+	var err error
+	if searcher, ok := svc.(FileSearcher); ok && query != "" {
+		result, err = searcher.SearchFiles(r.Context(), query, limit)
+	} else if searcher, ok := svc.(PersonSearcher); ok && person != "" {
+		result, err = searcher.SearchPerson(r.Context(), person, limit)
+	} else {
+		http.Error(w, "source does not support this search", http.StatusBadRequest)
+		return
+	}
+	c.reply(w, r, result, err)
+}
+
+// HTTPContentHandler downloads a file, format=text returns only its text
+func (c *FileController) HTTPContentHandler(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	svc, ok := c.integrations[q.Get("source")]
+	if !ok || !validID(q.Get("id")) {
+		http.Error(w, "a supported source and a valid id are required", http.StatusBadRequest)
+		return
+	}
+	get := svc.GetFile
+	if q.Get("format") == "text" {
+		texts, ok := svc.(TextGetter)
+		if !ok {
+			http.Error(w, "source does not provide text", http.StatusBadRequest)
+			return
+		}
+		get = texts.GetText
+	}
+	file, err := get(r.Context(), q.Get("id"))
+	c.reply(w, r, file, err)
+}
+
+func (c *FileController) HTTPUploadHandler(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	part, header, err := r.FormFile("file")
+	if err != nil {
+		status := http.StatusBadRequest
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "a multipart field 'file' of at most 200 MiB is required", status)
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	defer part.Close()
+	svc, ok := c.integrations[r.FormValue("target")].(Uploader)
+	if !ok {
+		http.Error(w, "a target that accepts uploads is required", http.StatusBadRequest)
+		return
+	}
+	file, err := io.ReadAll(part)
+	if err == nil {
+		err = svc.Upload(r.Context(), file, header.Filename, r.FormValue("title"))
+	}
+	c.reply(w, r, map[string]any{"filename": header.Filename, "size": len(file)}, err)
+}
+
+func statusOf(err error) int {
+	if errors.Is(err, ErrNotFound) {
+		return http.StatusNotFound
+	}
+	if errors.Is(err, ErrAmbiguous) {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func (c *FileController) reply(w http.ResponseWriter, r *http.Request, result any, err error) {
+	if err != nil {
+		status := statusOf(err)
+		c.log(r.Context(), slog.LevelWarn, "file request failed", "path", r.URL.Path, "status", status, "error", err)
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if file, ok := result.([]byte); ok {
+		w.Header().Set("Content-Type", http.DetectContentType(file))
+		_, _ = w.Write(file)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
+}
+
 func (c *FileController) log(ctx context.Context, level slog.Level, message string, args ...any) {
 	if c.logger != nil {
 		c.logger.Log(ctx, level, message, args...)
@@ -281,10 +284,13 @@ func (c *FileController) log(ctx context.Context, level slog.Level, message stri
 }
 
 func (c *FileController) RegisterRoutes(mux *http.ServeMux, authMiddleware func(http.Handler) http.Handler) {
-
-	transferHandler := http.HandlerFunc(c.HTTPTransferHandler)
-	lookupHandler := http.HandlerFunc(c.HTTPLookupHandler)
-
-	mux.Handle("POST /api/v1/files/transfer/", authMiddleware(transferHandler))
-	mux.Handle("GET /api/v1/files/lookup/", authMiddleware(lookupHandler))
+	for route, handler := range map[string]http.HandlerFunc{
+		"POST /api/v1/files/transfer/": c.HTTPTransferHandler,
+		"GET /api/v1/files/lookup/":    c.HTTPLookupHandler,
+		"GET /api/v1/files/search":     c.HTTPSearchHandler,
+		"GET /api/v1/files/content":    c.HTTPContentHandler,
+		"POST /api/v1/files/upload":    c.HTTPUploadHandler,
+	} {
+		mux.Handle(route, authMiddleware(handler))
+	}
 }

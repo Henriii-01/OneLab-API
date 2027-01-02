@@ -2,7 +2,16 @@ package fileService
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"mime/multipart"
+	"net/http"
+)
+
+var (
+	ErrNotFound  = errors.New("not found")
+	ErrAmbiguous = errors.New("several matches")
 )
 
 // IntegrationService is the base interface.
@@ -29,4 +38,40 @@ type FileTransferer interface {
 // Only implemented by services that support searching/looking up files.
 type FileLookuper interface {
 	LookupFile(ctx context.Context, filename string) (any, error)
+}
+
+// FileSearcher is an optional interface for services that search file contents.
+type FileSearcher interface {
+	SearchFiles(ctx context.Context, query string, limit int) (any, error)
+}
+
+// PersonSearcher is an optional interface for services that recognize people.
+type PersonSearcher interface {
+	SearchPerson(ctx context.Context, name string, limit int) (any, error)
+}
+
+// TextGetter is an optional interface for services that know the text of a file.
+type TextGetter interface {
+	GetText(ctx context.Context, fileID string) ([]byte, error)
+}
+
+// Uploader is an optional interface for uploads with a title, which may be empty.
+type Uploader interface {
+	Upload(ctx context.Context, file []byte, filename, title string) error
+}
+
+func send(req *http.Request) ([]byte, http.Header, error) {
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil, ErrNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil, fmt.Errorf("status %d, response: %s", resp.StatusCode, body)
+	}
+	return body, resp.Header, err
 }
