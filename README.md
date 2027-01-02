@@ -161,7 +161,7 @@ The file service integrations are registered in [fileService/registry.go](fileSe
 ### `immich`
 
 - supports file lookup by original filename, download, and upload
-- requires `ONELAB_IMMICH_API_KEY` with the permissions `user.read`, `asset.read`, `asset.download`, and `asset.upload`
+- requires `ONELAB_IMMICH_API_KEY` with the permissions `user.read`, `asset.read`, `asset.download`, `asset.upload`, and `person.read`
 - base URL via `ONELAB_IMMICH_BASE_URL`
 - accepts photos and videos only, so encrypted files and backup archives cannot be uploaded to it
 
@@ -221,7 +221,13 @@ The file controller registers these routes through `authController.Middleware`:
 | --- | --- | --- |
 | `POST` | `/api/v1/files/transfer/` | transfer a file from one configured service to another |
 | `GET` | `/api/v1/files/lookup/` | search for a file in a configured source service |
+| `GET` | `/api/v1/files/search` | search document texts or photos (`source`, `query` or `person`, `limit`) |
+| `GET` | `/api/v1/files/content` | download a file (`source`, `id`), or its text with `format=text` |
+| `POST` | `/api/v1/files/upload` | multipart upload to Paperless (`file`, `target`, `title`) |
 | `GET` | `/api/v1/backup` | create a backup from a configured source |
+
+The transfer request accepts `id` instead of `filename` for files in
+Paperless and Immich.
 
 The transfer request accepts an optional `encryption` field. Set it to a
 registered encryption method such as `pgp` to encrypt the file before it is
